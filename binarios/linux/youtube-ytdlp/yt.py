@@ -51,7 +51,7 @@ except ImportError:
     sys.exit("Falta rich. Instálalo con:  pip install rich")
 
 
-VERSION = "2.0"
+VERSION = "2.2"
 DIAS_AVISO = 60  # yt-dlp con más días que esto se marca como desactualizado
 
 # ----------------------------------------------------------------------
@@ -764,7 +764,7 @@ class RegistroPlaylist:
         self.p.fallo(mensaje)
 
 
-def descargar_playlist(url, carpeta_lista, estado, calidad, rango, total):
+def descargar_playlist(url, carpeta_lista, estado, calidad, rango, total, subtitulos=None):
     """Descarga la lista. Devuelve el ProgresoPlaylist con los contadores."""
     barras = ProgresoPlaylist(total)
     opciones = opciones_base(estado, carpeta_lista)
@@ -788,11 +788,146 @@ def descargar_playlist(url, carpeta_lista, estado, calidad, rango, total):
     else:
         opciones["format"] = selector_mp4(calidad)
         opciones["merge_output_format"] = "mp4"
+        if subtitulos:
+            # Con ignoreerrors=True un subtítulo que falle es solo un aviso.
+            opciones.update({
+                "writesubtitles": True,
+                "writeautomaticsub": True,
+                "subtitleslangs": list(subtitulos),
+                "sleep_interval_subtitles": 1,  # menos riesgo de 429 en listas largas
+            })
+            if estado["ffmpeg"]:
+                opciones["postprocessors"] = [
+                    {"key": "FFmpegSubtitlesConvertor", "format": "srt", "when": "before_dl"},
+                    # incrusta en el MP4 y conserva los .srt al lado
+                    {"key": "FFmpegEmbedSubtitle", "already_have_subtitle": True},
+                ]
 
     with barras.progress:
         with yt_dlp.YoutubeDL(opciones) as ydl:
             ydl.download([url])
     return barras
+
+
+# ======================================================================
+# Subtítulos (lógica)
+# ======================================================================
+EXT_SUBS = (".srt", ".vtt", ".ass", ".ttml", ".srv1", ".srv2", ".srv3", ".json3")
+
+
+def idioma_base(codigo):
+    """'es-419' -> 'es', 'en-orig' -> 'en'."""
+    return (codigo or "").split("-")[0].lower()
+
+
+def nombre_idioma(codigo):
+    nombres = {
+        "es": "español", "en": "inglés", "pt": "portugués", "fr": "francés",
+        "it": "italiano", "de": "alemán", "ja": "japonés", "ko": "coreano",
+        "zh": "chino", "ru": "ruso", "ar": "árabe", "hi": "hindi", "qu": "quechua",
+    }
+    return nombres.get(idioma_base(codigo), codigo)
+
+
+def iso639_2(codigo):
+    """Código de 3 letras para la metadata del MP4 ('es' -> 'spa')."""
+    try:
+        from yt_dlp.utils import ISO639Utils
+        return ISO639Utils.short2long(idioma_base(codigo)) or "und"
+    except Exception:  # noqa: BLE001
+        return "und"
+
+
+def subtitulos_disponibles(info):
+    """Devuelve (manuales, automaticos, idioma_original).
+
+    - manuales: subtítulos que subió el autor (los "del video").
+    - automaticos: generados por YouTube; incluyen el original ('xx-orig')
+      y las traducciones automáticas a ~150 idiomas.
+    """
+    manuales = sorted(k for k in (info.get("subtitles") or {}) if k != "live_chat")
+    automaticos = sorted(info.get("automatic_captions") or {})
+    original = info.get("language")
+    orig_auto = next((k for k in automaticos if k.endswith("-orig")), None)
+    if not original and orig_auto:
+        original = orig_auto[: -len("-orig")]
+    return manuales, automaticos, original
+
+
+def subtitulos_del_video(info):
+    """Idiomas para 'el subtítulo del video': los manuales del idioma original;
+    si no hay, todos los manuales; si no, el automático original."""
+    manuales, automaticos, original = subtitulos_disponibles(info)
+    if manuales:
+        del_original = [m for m in manuales if original and idioma_base(m) == idioma_base(original)]
+        return del_original or manuales
+    orig_auto = next((k for k in automaticos if k.endswith("-orig")), None)
+    if orig_auto:
+        return [orig_auto]
+    if original and original in automaticos:
+        return [original]
+    return []
+
+
+def descargar_subtitulos(url, ruta_video, idiomas, estado):
+    """Baja los subtítulos al lado del video (mismo nombre + .idioma.srt).
+
+    Se hace aparte de la descarga del video: si un subtítulo falla (p. ej. un
+    429 en una traducción), el video ya descargado no se pierde.
+    Devuelve {idioma: Path} con los que se guardaron.
+    """
+    base = str(ruta_video.with_suffix("")).replace("%", "%%")
+    opciones = opciones_base(estado, ruta_video.parent)
+    opciones.update({
+        "skip_download": True,
+        "writesubtitles": True,       # los del autor tienen prioridad...
+        "writeautomaticsub": True,    # ...si no hay, automáticos / traducciones
+        "subtitleslangs": list(idiomas),
+        "ignoreerrors": True,         # un idioma que falle no corta a los demás
+        "ignore_no_formats_error": True,
+        "outtmpl": {"default": base + ".%(ext)s"},
+    })
+    if estado["ffmpeg"]:
+        opciones["postprocessors"] = [{"key": "FFmpegSubtitlesConvertor",
+                                       "format": "srt", "when": "before_dl"}]
+    with yt_dlp.YoutubeDL(opciones) as ydl:
+        ydl.extract_info(url, download=True)
+
+    encontrados = {}
+    prefijo = ruta_video.stem + "."
+    for f in ruta_video.parent.iterdir():
+        if f.name.startswith(prefijo) and f.suffix.lower() in EXT_SUBS:
+            idioma = f.name[len(prefijo):-len(f.suffix)]
+            if idioma in idiomas:
+                # si hay .srt y .vtt del mismo idioma, se queda el .srt
+                if idioma not in encontrados or f.suffix.lower() == ".srt":
+                    encontrados[idioma] = f
+    return encontrados
+
+
+def incrustar_subtitulos(ruta_video, subs):
+    """Mete los subtítulos como pistas seleccionables dentro del MP4 (sin
+    recodificar). Los archivos .srt se conservan al lado del video."""
+    if not subs or ruta_video.suffix.lower() != ".mp4" or not shutil.which("ffmpeg"):
+        return False
+    temporal = ruta_video.with_name(ruta_video.stem + ".subs-tmp.mp4")
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(ruta_video)]
+    for _, archivo in subs:
+        cmd += ["-i", str(archivo)]
+    cmd += ["-map", "0"]
+    for i in range(len(subs)):
+        cmd += ["-map", str(i + 1)]
+    cmd += ["-c", "copy", "-c:s", "mov_text"]
+    for i, (idioma, _) in enumerate(subs):
+        cmd += [f"-metadata:s:s:{i}", f"language={iso639_2(idioma)}",
+                f"-metadata:s:s:{i}", f"title={nombre_idioma(idioma)} ({idioma})"]
+    cmd.append(str(temporal))
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0 or not temporal.exists():
+        temporal.unlink(missing_ok=True)
+        return False
+    os.replace(temporal, ruta_video)
+    return True
 
 
 # ======================================================================
@@ -1041,7 +1176,114 @@ def elegir_formato(formatos):
         error("Opción no válida. Escribe un N° de la lista, 'm' o '0'.")
 
 
-def pantalla_resultado(ruta, carpeta):
+def lista_idiomas(codigos, maximo=8):
+    texto = " · ".join(codigos[:maximo])
+    if len(codigos) > maximo:
+        texto += f" … (+{len(codigos) - maximo})"
+    return texto
+
+
+def leer_idiomas(texto):
+    return [c.strip() for c in texto.replace(";", ",").replace(" ", ",").split(",") if c.strip()]
+
+
+def elegir_subtitulos(info):
+    """Pregunta qué subtítulos bajar. Devuelve la lista de idiomas ([] = ninguno)."""
+    manuales, automaticos, original = subtitulos_disponibles(info)
+    del_video = subtitulos_del_video(info)
+    traducibles = [a for a in automaticos if not a.endswith("-orig")]
+
+    console.print(f"\n  [bold {BLANCO}]SUBTÍTULOS[/]")
+    if original:
+        console.print(f"  [{GRIS}]idioma del video[/]  [{TEXTO}]{nombre_idioma(original)} ({original})[/]")
+    if manuales:
+        console.print(f"  [{GRIS}]del autor[/]         [{LIMA}]{escape(lista_idiomas(manuales))}[/]")
+    else:
+        console.print(f"  [{GRIS}]del autor[/]         [{AMBAR}]no tiene[/]")
+    if traducibles:
+        console.print(f"  [{GRIS}]traducciones[/]      [{CIAN}]{len(traducibles)} idiomas (automáticas)[/]")
+    if not del_video and not automaticos:
+        aviso("Este video no tiene subtítulos.")
+        return []
+    console.print()
+
+    if del_video:
+        opcion("1", "Subtítulo del video", lista_idiomas(del_video, 3), activo=True)
+    if traducibles:
+        opcion("2", "Del video + traducción", "ej: es · en · pt")
+    opcion("3", "Elegir idiomas", "códigos separados por coma")
+    opcion("0", "Sin subtítulos")
+
+    disponibles = set(manuales) | set(automaticos)
+    while True:
+        op = pedir("subtítulos") or ("1" if del_video else "3")
+        if op == "0":
+            return []
+        if op == "1" and del_video:
+            return del_video
+        if op == "2" and traducibles:
+            sugerido = "es" if idioma_base(original) != "es" else "en"
+            texto = pedir(f"idioma de la traducción [{sugerido}]") or sugerido
+            extra = [c for c in leer_idiomas(texto) if c in disponibles and c not in del_video]
+            if not extra:
+                error("Idioma no disponible para este video.")
+                continue
+            return del_video + extra
+        if op == "3":
+            pedidos = leer_idiomas(pedir("idiomas (ej: es,en)"))
+            validos = [c for c in pedidos if c in disponibles]
+            for c in pedidos:
+                if c not in disponibles:
+                    aviso(f"'{c}' no está disponible para este video")
+            if validos:
+                return validos
+            continue
+        error("Opción no válida.")
+
+
+def paso_subtitulos(url, ruta_video, idiomas, estado):
+    """Descarga e incrusta los subtítulos. Nunca hace fallar la descarga del video."""
+    if not ruta_video or not ruta_video.exists():
+        return {}
+    console.print()
+    try:
+        with console.status(f"[{GRIS}]Descargando subtítulos: {', '.join(idiomas)}…[/]",
+                            spinner="dots", spinner_style=CIAN):
+            subs = descargar_subtitulos(url, ruta_video, idiomas, estado)
+    except KeyboardInterrupt:
+        aviso("Subtítulos cancelados (el video sí se descargó).")
+        return {}
+    except Exception as e:  # noqa: BLE001
+        aviso(f"No se pudieron bajar los subtítulos: {e}")
+        return {}
+
+    for idioma in idiomas:
+        if idioma in subs:
+            exito(f"subtítulo {idioma} · {subs[idioma].name}")
+        else:
+            aviso(f"subtítulo {idioma}: no se pudo descargar (prueba de nuevo más tarde)")
+
+    if subs:
+        with console.status(f"[{GRIS}]Incrustando subtítulos en el MP4…[/]",
+                            spinner="dots", spinner_style=CIAN):
+            ok = incrustar_subtitulos(ruta_video, list(subs.items()))
+        if ok:
+            exito("Subtítulos incrustados en el video (actívalos en tu reproductor)")
+        elif ruta_video.suffix.lower() == ".mp4":
+            info("No se pudieron incrustar; quedan como archivos .srt al lado del video")
+    return subs
+
+
+def elegir_subtitulos_lista():
+    """Para playlists: idiomas fijos para todos los videos ([] = ninguno)."""
+    console.print(f"\n  [bold {BLANCO}]SUBTÍTULOS[/]")
+    console.print(f"  [{GRIS}]Escribe el idioma de los videos para su subtítulo original,[/]")
+    console.print(f"  [{GRIS}]u otro idioma para la traducción automática. Ej: es  ·  es,en[/]")
+    texto = pedir("idiomas [es]") or "es"
+    return leer_idiomas(texto)
+
+
+def pantalla_resultado(ruta, carpeta, subs=None):
     filas = Table.grid(padding=(0, 3))
     filas.add_column(style=GRIS)
     filas.add_column(style=BLANCO)
@@ -1049,6 +1291,8 @@ def pantalla_resultado(ruta, carpeta):
         filas.add_row("archivo", escape(ruta.name))
         filas.add_row("tamaño", tamano_legible(ruta.stat().st_size))
         filas.add_row("carpeta", escape(ruta_corta(ruta.parent)))
+        if subs:
+            filas.add_row("subtítulos", escape(", ".join(subs)))
     else:
         filas.add_row("carpeta", escape(str(carpeta)))
     console.print()
@@ -1141,8 +1385,15 @@ def flujo_descarga(carpeta, estado, url=None):
         info("Descarga cancelada.")
         return
 
+    idiomas_subs = []
+    solo_audio = formato is not None and tipo_formato(formato) == "solo audio"
+    if not solo_audio and confirmar("¿Descargar subtítulos?", "n"):
+        idiomas_subs = elegir_subtitulos(info_video)
+
     console.print()
     console.print(f"  [{CIAN}]▸[/] [{GRIS}]destino[/] [{TEXTO}]{escape(ruta_corta(carpeta))}[/]")
+    if idiomas_subs:
+        console.print(f"  [{CIAN}]▸[/] [{GRIS}]subtítulos[/] [{TEXTO}]{escape(', '.join(idiomas_subs))}[/]")
     if not comprobar_espacio(carpeta):
         return
     console.print()
@@ -1160,8 +1411,9 @@ def flujo_descarga(carpeta, estado, url=None):
         pausa("La descarga falló")
         return
 
+    subs = paso_subtitulos(url, ruta, idiomas_subs, estado) if idiomas_subs else {}
     escanear_galeria(ruta)
-    pantalla_resultado(ruta, carpeta)
+    pantalla_resultado(ruta, carpeta, subs)
     tipo = "AUDIO" if formato is not None and tipo_formato(formato) == "solo audio" else "VIDEO"
     guardar_historial(url, info_video.get("title"), tipo)
     pausa("Descarga completada")
@@ -1299,6 +1551,10 @@ def flujo_playlist(carpeta, estado, url=None):
         return
     rango, cantidad = elegir_rango(total)
 
+    idiomas_subs = []
+    if calidad != "mp3" and confirmar("¿Descargar subtítulos?", "n"):
+        idiomas_subs = elegir_subtitulos_lista()
+
     carpeta_lista = carpeta / nombre_carpeta_lista(info_lista.get("title"))
     try:
         carpeta_lista.mkdir(parents=True, exist_ok=True)
@@ -1310,6 +1566,8 @@ def flujo_playlist(carpeta, estado, url=None):
     console.print()
     console.print(f"  [{CIAN}]▸[/] [{GRIS}]destino[/] [{TEXTO}]{escape(ruta_corta(carpeta_lista))}[/]")
     console.print(f"  [{CIAN}]▸[/] [{GRIS}]videos[/]  [{TEXTO}]{cantidad} de {total}[/]")
+    if idiomas_subs:
+        console.print(f"  [{CIAN}]▸[/] [{GRIS}]subtítulos[/] [{TEXTO}]{escape(', '.join(idiomas_subs))}[/]")
     if not comprobar_espacio(carpeta):
         return
     if not confirmar(f"¿Descargar {cantidad} videos?", "s"):
@@ -1319,7 +1577,8 @@ def flujo_playlist(carpeta, estado, url=None):
 
     try:
         with MantenerDespierto():
-            barras = descargar_playlist(url, carpeta_lista, estado, calidad, rango, cantidad)
+            barras = descargar_playlist(url, carpeta_lista, estado, calidad, rango, cantidad,
+                                        idiomas_subs)
     except KeyboardInterrupt:
         console.print()
         aviso("Descarga interrumpida. Repite la misma lista: se retoma donde quedó.")
