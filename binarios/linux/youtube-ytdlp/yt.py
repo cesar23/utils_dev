@@ -20,6 +20,7 @@ Requisitos:
 
 import json
 import os
+import re
 import shutil
 import importlib.util
 import site
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import sysconfig
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -51,7 +53,7 @@ except ImportError:
     sys.exit("Falta rich. Instálalo con:  pip install rich")
 
 
-VERSION = "2.2"
+VERSION = "2.3"
 DIAS_AVISO = 60  # yt-dlp con más días que esto se marca como desactualizado
 
 # ----------------------------------------------------------------------
@@ -130,6 +132,27 @@ def fecha_legible(f):
     if f and len(f) == 8:
         return f"{f[6:8]}/{f[4:6]}/{f[0:4]}"
     return "desconocida"
+
+
+def slug_oracion(texto, maximo=100):
+    """Título -> slug tipo oración, legible y seguro en cualquier sistema.
+
+    'Oracle Cloud Infrastructure as Code ｜ OCI ｜ Terraform'
+        -> 'Oracle-cloud-infrastructure-as-code-oci-terraform'
+    Quita tildes y símbolos raros (｜ 【】 emojis…), une con guiones, todo en
+    minúscula salvo la primera letra y corta en una palabra completa.
+    Los títulos en otros alfabetos (日本語, кириллица) se conservan.
+    """
+    letras = []
+    for c in unicodedata.normalize("NFKC", texto or ""):  # ｜ → |, ＡＢＣ → ABC
+        base = unicodedata.normalize("NFD", c)[0]
+        # solo se quitan tildes de letras latinas (é → e, ñ → n);
+        # en japonés, ruso, etc. la marca es parte de la letra (ド, й)
+        letras.append(base if base.isascii() else c)
+    t = re.sub(r"[\W_]+", "-", "".join(letras)).strip("-").lower()
+    if len(t) > maximo:
+        t = t[:maximo].rsplit("-", 1)[0]
+    return t[:1].upper() + t[1:]
 
 
 def acortar_ruta(ruta, maximo=48):
@@ -554,6 +577,23 @@ class ProgresoDescarga:
             self.progress.console.print(f"  [{AMBAR}]◆[/] [{AMBAR}]uniendo video + audio con ffmpeg…[/]")
 
 
+def agregar_slug(ydl):
+    """Añade el campo %(slug)s a cada video antes de que yt-dlp le ponga nombre."""
+    from yt_dlp.postprocessor import PostProcessor
+
+    class SlugPP(PostProcessor):
+        def run(self, info):
+            info["slug"] = slug_oracion(info.get("title")) or "Video"
+            return [], info
+
+    ydl.add_post_processor(SlugPP(), when="pre_process")
+
+
+# Nombres de archivo:  Titulo-en-slug_ID.mp4   /   001-Titulo-en-slug_ID.mp4
+PLANTILLA_VIDEO = "%(slug)s_%(id)s.%(ext)s"
+PLANTILLA_LISTA = "%(playlist_index)03d-%(slug)s_%(id)s.%(ext)s"
+
+
 def selector_para(formato):
     if formato is None:
         return SELECTOR_MEJOR
@@ -569,7 +609,7 @@ def _descargar_una_vez(url, formato, carpeta, estado):
     opciones = opciones_base(estado, carpeta)
     opciones.update({
         "format": selector_para(formato),
-        "outtmpl": str(carpeta / "%(title).150B [%(id)s].%(ext)s"),
+        "outtmpl": str(carpeta / PLANTILLA_VIDEO),
         "continuedl": True,
         "noprogress": True,
         "progress_hooks": [barras.hook],
@@ -581,6 +621,7 @@ def _descargar_una_vez(url, formato, carpeta, estado):
 
     with barras.progress:
         with yt_dlp.YoutubeDL(opciones) as ydl:
+            agregar_slug(ydl)
             resultado = ydl.extract_info(url, download=True)
 
     descargas = resultado.get("requested_downloads") or []
@@ -667,12 +708,8 @@ def rango_valido(rango):
 
 
 def nombre_carpeta_lista(titulo):
-    try:
-        from yt_dlp.utils import sanitize_filename
-        limpio = sanitize_filename(titulo or "", restricted=False)
-    except Exception:  # noqa: BLE001
-        limpio = "".join(c for c in (titulo or "") if c not in '<>:"/\\|?*')
-    return (limpio.strip(" .") or "playlist")[:120]
+    """Carpeta de la playlist con el mismo estilo de slug que los archivos."""
+    return slug_oracion(titulo) or "Playlist"
 
 
 class ProgresoPlaylist:
@@ -772,7 +809,7 @@ def descargar_playlist(url, carpeta_lista, estado, calidad, rango, total, subtit
         "noplaylist": False,
         "ignoreerrors": True,   # un video caído no detiene la lista
         "download_archive": str(carpeta_lista / ".descargados.txt"),  # reanudar
-        "outtmpl": str(carpeta_lista / "%(playlist_index)03d - %(title).120B [%(id)s].%(ext)s"),
+        "outtmpl": str(carpeta_lista / PLANTILLA_LISTA),
         "continuedl": True,
         "noprogress": True,
         "logger": RegistroPlaylist(barras),
@@ -805,7 +842,9 @@ def descargar_playlist(url, carpeta_lista, estado, calidad, rango, total, subtit
 
     with barras.progress:
         with yt_dlp.YoutubeDL(opciones) as ydl:
+            agregar_slug(ydl)
             ydl.download([url])
+    limpiar_subs_carpeta(carpeta_lista)
     return barras
 
 
@@ -869,6 +908,31 @@ def subtitulos_del_video(info):
     return []
 
 
+def limpiar_nombre_sub(archivo, reemplazar=True):
+    """'Video_ID.en-orig.srt' -> 'Video_ID.en.srt' para que VLC, MPV y los
+    reproductores de Windows/Android lo carguen solos junto al video."""
+    m = re.match(r"^(.*)\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*?)-orig(\.[A-Za-z0-9]+)$", archivo.name)
+    if not m:
+        return archivo
+    destino = archivo.with_name(f"{m.group(1)}.{m.group(2)}{m.group(3)}")
+    if destino.exists() and not reemplazar:
+        return archivo
+    try:
+        os.replace(archivo, destino)
+    except OSError:
+        return archivo
+    return destino
+
+
+def limpiar_subs_carpeta(carpeta):
+    try:
+        for f in carpeta.iterdir():
+            if f.suffix.lower() in EXT_SUBS and "-orig." in f.name:
+                limpiar_nombre_sub(f, reemplazar=False)
+    except OSError:
+        pass
+
+
 def descargar_subtitulos(url, ruta_video, idiomas, estado):
     """Baja los subtítulos al lado del video (mismo nombre + .idioma.srt).
 
@@ -902,7 +966,10 @@ def descargar_subtitulos(url, ruta_video, idiomas, estado):
                 # si hay .srt y .vtt del mismo idioma, se queda el .srt
                 if idioma not in encontrados or f.suffix.lower() == ".srt":
                     encontrados[idioma] = f
-    return encontrados
+    # 'en-orig' pasa a 'en', salvo que también se haya pedido 'en' (no pisarlo)
+    return {idioma: (f if idioma.endswith("-orig") and idioma[:-5] in idiomas
+                     else limpiar_nombre_sub(f))
+            for idioma, f in encontrados.items()}
 
 
 def incrustar_subtitulos(ruta_video, subs):
@@ -920,7 +987,9 @@ def incrustar_subtitulos(ruta_video, subs):
     cmd += ["-c", "copy", "-c:s", "mov_text"]
     for i, (idioma, _) in enumerate(subs):
         cmd += [f"-metadata:s:s:{i}", f"language={iso639_2(idioma)}",
-                f"-metadata:s:s:{i}", f"title={nombre_idioma(idioma)} ({idioma})"]
+                f"-metadata:s:s:{i}",
+                f"title={nombre_idioma(idioma).capitalize()}"
+                + (" · original" if idioma.endswith("-orig") else "")]
     cmd.append(str(temporal))
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0 or not temporal.exists():
