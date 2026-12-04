@@ -12,7 +12,7 @@ fi
 echo "" > $BASHRC_PATH
 # Escribir el nuevo contenido en .bashrc
 cat > "$BASHRC_PATH" << 'EOF'
-VERSION_BASHRC=5.0.0
+VERSION_BASHRC=5.1.0
 VERSION_PLATFORM='(TERMUX)'
 
 # ::::::::::::: START CONSTANT ::::::::::::::
@@ -415,6 +415,39 @@ fi
 # alias dcb="docker compose build"
 # alias dcr="docker compose restart"
 
+
+# ====================================================
+# funciones para python
+# ====================================================
+_find_python() {
+  local p
+  for p in python python3 py; do
+    if command -v "$p" >/dev/null 2>&1 && "$p" --version >/dev/null 2>&1; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+mkvenv() {
+  [ -d .venv ] && { msg ".venv ya existe" WARNING; return 1; }
+  local py; py=$(_find_python) || { msg "No se encontró Python" ERROR; return 1; }
+  run_cmd "$py" -m venv .venv && msg "Entorno creado. Actívalo con: va" SUCCESS
+}
+
+va() {
+  local f
+  for f in .venv/Scripts/activate .venv/bin/activate; do
+    [ -f "$f" ] && { source "$f" && msg "Activado: $VIRTUAL_ENV" INFO; return; }
+  done
+  msg "No hay .venv aquí (usa mkvenv)" ERROR; return 1
+}
+
+vd() {
+  [ -n "$VIRTUAL_ENV" ] && deactivate && msg "Entorno desactivado" INFO \
+    || msg "No hay entorno activo" WARNING
+}
 # ==========================================================================
 # Cargar prompt guardado al iniciar sesión (solo si no es SSH)
 # ==========================================================================
@@ -425,7 +458,6 @@ load_saved_prompt
 # ==========================================================================
 # END ~/.bash_profile - Configuración de Bash por César
 # ==========================================================================
-
 EOF
 
 echo "✅ Configuración aplicada en $BASHRC_PATH"
